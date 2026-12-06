@@ -55,7 +55,11 @@ Or configure manually:
    ```
 4. If using `unlock.mode: "pin"`, save your PIN securely in Windows Credential Manager:
    ```powershell
-   .venv\Scripts\python.exe setup_device.py --set-pin
+   .venv\Scripts\python.exe setup_device.py --set-pin --device default
+   ```
+5. **Adding another phone:** Run `--add-phone` to pair a second Android device and bind a hotkey to it without overwriting your existing setup:
+   ```powershell
+   .venv\Scripts\python.exe setup_device.py --add-phone
    ```
 
 ---

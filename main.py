@@ -47,12 +47,17 @@ class DebouncedDispatcher:
 
     def __init__(
         self,
-        controller: PhoneController,
+        controller: PhoneController | dict[str, PhoneController],
         debounce_seconds: float = 0.8,
         notify_fn: Callable[[str, str], None] | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.controller = controller
+        if isinstance(controller, dict):
+            self.controllers = controller
+            self.controller = next(iter(controller.values()))
+        else:
+            self.controllers = {"default": controller}
+            self.controller = controller
         self.debounce_seconds = debounce_seconds
         self._notify = notify_fn
         self._clock = clock_fn
@@ -79,9 +84,15 @@ class DebouncedDispatcher:
         self._executor.submit(self._execute_safe, action)
         return True
 
+    def _resolve_controller(self, action: HotkeyAction) -> PhoneController:
+        if action.device and action.device in self.controllers:
+            return self.controllers[action.device]
+        return self.controller
+
     def _execute_safe(self, action: HotkeyAction) -> None:
         try:
-            result = self.controller.wake_unlock_and_launch(action)
+            target_controller = self._resolve_controller(action)
+            result = target_controller.wake_unlock_and_launch(action)
             LOGGER.info(
                 "Completed '%s' on %s (woke=%s, unlocked=%s, launched=%s)",
                 action.name,
@@ -117,11 +128,24 @@ def _create_tray_image():
     return img
 
 
-def build_controller(config: AppConfig) -> PhoneController:
-    """Construct AdbManager and PhoneController from loaded configuration."""
+def build_controllers(config: AppConfig) -> dict[str, PhoneController]:
+    """Construct one PhoneController per configured phone profile."""
     adb_exe = find_adb_executable(config.adb_path)
-    adb = AdbManager(device=config.device, adb_executable=adb_exe)
-    return PhoneController(adb=adb, unlock=config.unlock)
+    if not config.devices:
+        adb = AdbManager(device=config.device, adb_executable=adb_exe)
+        return {"default": PhoneController(adb=adb, unlock=config.unlock)}
+    return {
+        name: PhoneController(
+            adb=AdbManager(device=profile.device, adb_executable=adb_exe),
+            unlock=profile.unlock,
+        )
+        for name, profile in config.devices.items()
+    }
+
+
+def build_controller(config: AppConfig) -> PhoneController:
+    """Construct the primary PhoneController from loaded configuration."""
+    return next(iter(build_controllers(config).values()))
 
 
 def find_action(config: AppConfig, selector: str) -> HotkeyAction:
@@ -142,7 +166,8 @@ def run_daemon(config: AppConfig) -> int:
     """Start the global hotkey listener and optional Windows tray icon."""
     from pynput import keyboard
 
-    controller = build_controller(config)
+    controllers = build_controllers(config)
+    multi_device = len(controllers) > 1
     tray_icon_ref: list[object] = []
     notify_queue: queue.Queue[tuple[str, str]] = queue.Queue()
 
@@ -150,7 +175,7 @@ def run_daemon(config: AppConfig) -> int:
         notify_queue.put((title, msg))
 
     dispatcher = DebouncedDispatcher(
-        controller=controller,
+        controller=controllers,
         debounce_seconds=config.debounce_seconds,
         notify_fn=enqueue_notice if config.tray_icon else None,
     )
@@ -162,9 +187,14 @@ def run_daemon(config: AppConfig) -> int:
 
     listener = keyboard.GlobalHotKeys(bindings)
     listener.start()
-    LOGGER.info("Listening for %d hotkey(s):", len(config.hotkeys))
+    LOGGER.info(
+        "Listening for %d hotkey(s) across %d device(s):",
+        len(config.hotkeys),
+        len(controllers),
+    )
     for action in config.hotkeys:
-        LOGGER.info("  %s -> %s (%s)", action.hotkey, action.name, action.package)
+        dev_label = action.device or next(iter(controllers))
+        LOGGER.info("  [%s] %s -> %s (%s)", dev_label, action.hotkey, action.name, action.package)
 
     stop_event = threading.Event()
 
@@ -178,8 +208,12 @@ def run_daemon(config: AppConfig) -> int:
         def make_menu_callback(act: HotkeyAction):
             return lambda _icon, _item: dispatcher.submit(act)
 
+        def format_label(act: HotkeyAction) -> str:
+            prefix = f"[{act.device}] " if multi_device and act.device else ""
+            return f"{prefix}{act.name} ({act.hotkey})"
+
         action_items = [
-            pystray.MenuItem(f"{act.name} ({act.hotkey})", make_menu_callback(act))
+            pystray.MenuItem(format_label(act), make_menu_callback(act))
             for act in config.hotkeys
         ]
         menu = pystray.Menu(
@@ -256,19 +290,26 @@ def cli(argv: list[str] | None = None) -> int:
     if args.command == "run":
         return run_daemon(config)
 
-    controller = build_controller(config)
+    controllers = build_controllers(config)
     if args.command == "status":
-        status = controller.get_status()
-        print(
-            f"Connected: {status.target} | Awake: {status.is_awake} | Locked: {status.is_locked}"
-        )
-        return 0
+        had_error = False
+        for name, controller in controllers.items():
+            try:
+                status = controller.get_status()
+                print(
+                    f"[{name}] Connected: {status.target} | Awake: {status.is_awake} | Locked: {status.is_locked}"
+                )
+            except AdbError as exc:
+                had_error = True
+                print(f"[{name}] Error: {exc}")
+        return 1 if had_error else 0
 
     if args.command == "trigger":
         action = find_action(config, args.selector)
-        result = controller.wake_unlock_and_launch(action)
+        dev_name = config.resolve_device_name(action.device)
+        result = controllers[dev_name].wake_unlock_and_launch(action)
         print(
-            f"Launched '{result['action']}' ({result['launched']}) on {result['target']} "
+            f"[{dev_name}] Launched '{result['action']}' ({result['launched']}) on {result['target']} "
             f"[woke={result['woke']}, unlocked={result['unlocked']}]"
         )
         return 0

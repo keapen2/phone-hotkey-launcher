@@ -9,22 +9,38 @@ debounce_seconds: 0.8
 # Show a Windows system tray icon when running `python main.py run`.
 tray_icon: true
 
-device:
-  # Recommended: reserve a static IP for your phone in your router's DHCP settings.
-  ip: "192.168.1.50"
-  # Default port for `adb tcpip 5555` mode, or fallback if mDNS is disabled.
-  port: 5555
-  # On Android 11+, Wireless Debugging rotates ports; mDNS discovers the active port automatically.
-  use_mdns: true
-  # Optional substring to match a specific device in `adb mdns services` (useful if multiple phones exist).
-  mdns_service_name: ""
-  timeout_seconds: 4.0
-  retries: 1
+# You can configure a single phone under `device:` OR multiple phones under `devices:`.
+devices:
+  default:
+    # Recommended: reserve a static IP for your phone in your router's DHCP settings.
+    ip: "192.168.1.50"
+    # Default port for `adb tcpip 5555` mode, or fallback if mDNS is disabled.
+    port: 5555
+    # On Android 11+, Wireless Debugging rotates ports; mDNS discovers the active port automatically.
+    use_mdns: true
+    # Optional substring to match a specific device in `adb mdns services` (useful if multiple phones exist).
+    mdns_service_name: ""
+    timeout_seconds: 4.0
+    retries: 1
+    unlock:
+      mode: "swipe"
+      pin_keyring_service: "phone-hotkey-launcher"
+      pin_keyring_username: "default"
 
+  # Example second phone:
+  # phone2:
+  #   ip: "192.168.1.60"
+  #   port: 5555
+  #   use_mdns: true
+  #   unlock:
+  #     mode: "pin"
+  #     pin_keyring_username: "phone2"
+
+# Default unlock settings (used unless overridden per device).
 unlock:
   # Options: "none" (no lockscreen), "swipe" (swipe-only / Smart Lock / Extend Unlock), "pin" (stored in Windows Credential Manager)
   mode: "swipe"
-  # Used only when mode is "pin". Store PIN securely via: python setup_device.py --set-pin
+  # Used only when mode is "pin". Store PIN securely via: python setup_device.py --set-pin --device <name>
   pin_keyring_service: "phone-hotkey-launcher"
   pin_keyring_username: "default"
   swipe_duration_ms: 250
@@ -34,6 +50,7 @@ unlock:
 hotkeys:
   - name: "Launch Spotify"
     hotkey: "<ctrl>+<alt>+1"
+    device: "default"
     package: "com.spotify.music"
     # Optional explicit component activity (leave blank to auto-resolve).
     activity: ""
@@ -42,6 +59,7 @@ hotkeys:
 
   - name: "Open Chrome"
     hotkey: "<ctrl>+<alt>+2"
+    device: "default"
     package: "com.android.chrome"
     activity: ""
     uri: ""

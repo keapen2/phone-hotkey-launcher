@@ -29,6 +29,7 @@ from phone_actions import (
     parse_resolved_component,
     parse_screen_size,
 )
+from setup_device import migrate_to_multi_device_dict
 
 
 class FakeAdbRunner:
@@ -89,8 +90,71 @@ hotkeys:
 """,
                 encoding="utf-8",
             )
+        with self.assertRaises(ConfigError):
+            load_config(cfg_path)
+
+    def test_load_multi_device_config_with_per_device_unlock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.yaml"
+            cfg_path.write_text(
+                """
+devices:
+  pixel:
+    ip: "192.168.1.40"
+    unlock:
+      mode: "swipe"
+  samsung:
+    ip: "192.168.1.55"
+    unlock:
+      mode: "pin"
+hotkeys:
+  - name: "YouTube on Pixel"
+    hotkey: "<ctrl>+<alt>+1"
+    device: "pixel"
+    package: "com.google.android.youtube"
+  - name: "Spotify on Samsung"
+    hotkey: "<ctrl>+<alt>+2"
+    device: "samsung"
+    package: "com.spotify.music"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(set(cfg.devices.keys()), {"pixel", "samsung"})
+            self.assertEqual(cfg.devices["pixel"].unlock.mode, "swipe")
+            self.assertEqual(cfg.devices["samsung"].unlock.mode, "pin")
+            self.assertEqual(cfg.devices["samsung"].unlock.pin_keyring_username, "samsung")
+            self.assertEqual(cfg.hotkeys[1].device, "samsung")
+
+    def test_unknown_hotkey_device_raises_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.yaml"
+            cfg_path.write_text(
+                """
+devices:
+  pixel:
+    ip: "192.168.1.40"
+hotkeys:
+  - hotkey: "<ctrl>+<alt>+1"
+    device: "tablet"
+    package: "com.spotify.music"
+""",
+                encoding="utf-8",
+            )
             with self.assertRaises(ConfigError):
                 load_config(cfg_path)
+
+    def test_migrate_legacy_single_device_dict(self) -> None:
+        legacy = {
+            "device": {"ip": "192.168.1.40", "port": 5555},
+            "unlock": {"mode": "swipe"},
+            "hotkeys": [{"name": "YouTube", "hotkey": "<ctrl>+<alt>+1", "package": "com.yt"}],
+        }
+        migrated = migrate_to_multi_device_dict(legacy)
+        self.assertNotIn("device", migrated)
+        self.assertIn("default", migrated["devices"])
+        self.assertEqual(migrated["devices"]["default"]["ip"], "192.168.1.40")
+        self.assertEqual(migrated["hotkeys"][0]["device"], "default")
 
     def test_invalid_unlock_mode_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,8 +171,71 @@ hotkeys:
 """,
                 encoding="utf-8",
             )
+        with self.assertRaises(ConfigError):
+            load_config(cfg_path)
+
+    def test_load_multi_device_config_with_per_device_unlock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.yaml"
+            cfg_path.write_text(
+                """
+devices:
+  pixel:
+    ip: "192.168.1.40"
+    unlock:
+      mode: "swipe"
+  samsung:
+    ip: "192.168.1.55"
+    unlock:
+      mode: "pin"
+hotkeys:
+  - name: "YouTube on Pixel"
+    hotkey: "<ctrl>+<alt>+1"
+    device: "pixel"
+    package: "com.google.android.youtube"
+  - name: "Spotify on Samsung"
+    hotkey: "<ctrl>+<alt>+2"
+    device: "samsung"
+    package: "com.spotify.music"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(set(cfg.devices.keys()), {"pixel", "samsung"})
+            self.assertEqual(cfg.devices["pixel"].unlock.mode, "swipe")
+            self.assertEqual(cfg.devices["samsung"].unlock.mode, "pin")
+            self.assertEqual(cfg.devices["samsung"].unlock.pin_keyring_username, "samsung")
+            self.assertEqual(cfg.hotkeys[1].device, "samsung")
+
+    def test_unknown_hotkey_device_raises_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.yaml"
+            cfg_path.write_text(
+                """
+devices:
+  pixel:
+    ip: "192.168.1.40"
+hotkeys:
+  - hotkey: "<ctrl>+<alt>+1"
+    device: "tablet"
+    package: "com.spotify.music"
+""",
+                encoding="utf-8",
+            )
             with self.assertRaises(ConfigError):
                 load_config(cfg_path)
+
+    def test_migrate_legacy_single_device_dict(self) -> None:
+        legacy = {
+            "device": {"ip": "192.168.1.40", "port": 5555},
+            "unlock": {"mode": "swipe"},
+            "hotkeys": [{"name": "YouTube", "hotkey": "<ctrl>+<alt>+1", "package": "com.yt"}],
+        }
+        migrated = migrate_to_multi_device_dict(legacy)
+        self.assertNotIn("device", migrated)
+        self.assertIn("default", migrated["devices"])
+        self.assertEqual(migrated["devices"]["default"]["ip"], "192.168.1.40")
+        self.assertEqual(migrated["hotkeys"][0]["device"], "default")
 
 
 class AdbManagerTests(unittest.TestCase):
@@ -391,6 +518,34 @@ class DebouncedDispatcherTests(unittest.TestCase):
             self.assertFalse(dispatcher.should_accept("<ctrl>+<alt>+1"))
             now[0] = 10.9
             self.assertTrue(dispatcher.should_accept("<ctrl>+<alt>+1"))
+        finally:
+            dispatcher.shutdown()
+
+    def test_routes_action_to_matching_device_controller(self) -> None:
+        runner_a = FakeAdbRunner([])
+        runner_b = FakeAdbRunner([])
+        ctrl_a = PhoneController(
+            AdbManager(DeviceConfig(ip="192.168.1.40"), "adb", runner=runner_a),
+            UnlockConfig(mode="none"),
+        )
+        ctrl_b = PhoneController(
+            AdbManager(DeviceConfig(ip="192.168.1.55"), "adb", runner=runner_b),
+            UnlockConfig(mode="none"),
+        )
+        dispatcher = DebouncedDispatcher(
+            controller={"phone1": ctrl_a, "phone2": ctrl_b},
+            debounce_seconds=0.8,
+        )
+        try:
+            resolved = dispatcher._resolve_controller(
+                HotkeyAction(
+                    name="Second Phone",
+                    hotkey="<ctrl>+<alt>+2",
+                    package="com.spotify.music",
+                    device="phone2",
+                )
+            )
+            self.assertIs(resolved, ctrl_b)
         finally:
             dispatcher.shutdown()
 
