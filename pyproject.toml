@@ -1,0 +1,16 @@
+[project]
+name = "phone-hotkey-launcher"
+version = "0.1.0"
+description = "Wake and unlock an Android phone over Wi-Fi and launch an app from a Windows global hotkey."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "keyring>=25.0.0",
+    "pillow>=10.0.0",
+    "pynput>=1.7.7",
+    "pystray>=0.19.5",
+    "pyyaml>=6.0.1",
+]
+
+[project.scripts]
+phone-hotkey = "main:cli"

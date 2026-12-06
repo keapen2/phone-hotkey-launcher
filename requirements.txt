@@ -1,0 +1,5 @@
+keyring>=25.0.0
+pillow>=10.0.0
+pynput>=1.7.7
+pystray>=0.19.5
+pyyaml>=6.0.1
