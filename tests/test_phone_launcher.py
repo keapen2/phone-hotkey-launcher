@@ -26,6 +26,7 @@ from phone_actions import (
     UnlockError,
     parse_is_awake,
     parse_is_locked,
+    parse_is_locked_state,
     parse_resolved_component,
     parse_screen_size,
 )
@@ -357,6 +358,24 @@ class PhoneActionsTests(unittest.TestCase):
         self.assertTrue(parse_is_locked("mShowingLockscreen=true"))
         self.assertTrue(parse_is_locked("isStatusBarKeyguard=true"))
         self.assertFalse(parse_is_locked("mShowingLockscreen=false isStatusBarKeyguard=false"))
+        self.assertTrue(
+            parse_is_locked(
+                "  KeyguardServiceDelegate\n"
+                "    showing=true\n"
+                "    occluded=false\n"
+            )
+        )
+        self.assertFalse(
+            parse_is_locked(
+                "  KeyguardServiceDelegate\n"
+                "    showing=false\n"
+                "    occluded=false\n"
+            )
+        )
+        self.assertTrue(parse_is_locked("  mKeyguardShowing=true"))
+        self.assertTrue(parse_is_locked("  isKeyguardShowing=true"))
+        self.assertTrue(parse_is_locked("user=0 deviceLocked=1"))
+        self.assertIsNone(parse_is_locked_state("unrelated dumpsys output"))
 
         self.assertEqual(parse_screen_size("Physical size: 1080x2400"), (1080, 2400))
         self.assertEqual(
@@ -404,10 +423,79 @@ class PhoneActionsTests(unittest.TestCase):
 
         shell_cmds = [c[3:] for c in runner.calls if len(c) > 3 and c[3] == "shell"]
         self.assertIn(["shell", "input", "keyevent", "224"], shell_cmds)
-        self.assertIn(["shell", "input", "swipe", "540", "1920", "540", "600", "250"], shell_cmds)
+        self.assertIn(["shell", "input", "swipe", "540", "1968", "540", "528", "250"], shell_cmds)
         self.assertIn(["shell", "input", "text", "2468"], shell_cmds)
         self.assertIn(["shell", "input", "keyevent", "66"], shell_cmds)
         self.assertIn(["shell", "am", "start", "-n", "com.spotify.music/.MainActivity"], shell_cmds)
+
+    def test_unlock_falls_back_to_activity_keyguard_controller(self) -> None:
+        runner = FakeAdbRunner(
+            [
+                CommandResult(0, "List of devices attached\n192.168.1.40:41895\tdevice\n", ""),
+                CommandResult(0, "mWakefulness=Asleep", ""),
+                CommandResult(0, "", ""),
+                # dumpsys window lacks mShowingLockscreen on newer Android
+                CommandResult(0, "WINDOW MANAGER WINDOWS\n  mCurrentFocus=null\n", ""),
+                # dumpsys activity activities has KeyguardController
+                CommandResult(0, "KeyguardController:\n  mKeyguardShowing=true\n", ""),
+                # wm size -> swipe -> pin -> enter
+                CommandResult(0, "Physical size: 1080x2400", ""),
+                CommandResult(0, "", ""),
+                CommandResult(0, "", ""),
+                CommandResult(0, "", ""),
+                # launch app
+                CommandResult(0, "com.google.android.youtube/.app.honeycomb.Shell$HomeActivity", ""),
+                CommandResult(0, "Starting: Intent { ... }", ""),
+            ]
+        )
+        mgr = AdbManager(DeviceConfig(ip="192.168.1.40", port=41895), "adb", runner=runner)
+        controller = PhoneController(
+            adb=mgr,
+            unlock=UnlockConfig(mode="pin", post_wake_delay_ms=0, post_unlock_delay_ms=0),
+            pin_provider=lambda _s, _u: "1234",
+            sleep_fn=lambda _sec: None,
+        )
+        result = controller.wake_unlock_and_launch(
+            HotkeyAction(
+                name="YouTube",
+                hotkey="<ctrl>+<alt>+1",
+                package="com.google.android.youtube",
+            )
+        )
+        self.assertTrue(result["woke"])
+        self.assertTrue(result["unlocked"])
+
+    def test_unlock_assumed_when_woken_and_dumpsys_indeterminate(self) -> None:
+        runner = FakeAdbRunner(
+            [
+                CommandResult(0, "List of devices attached\n192.168.1.40:41895\tdevice\n", ""),
+                CommandResult(0, "mWakefulness=Asleep", ""),
+                CommandResult(0, "", ""),
+                # window, activity, and trust all indeterminate
+                CommandResult(0, "no keyguard lines", ""),
+                CommandResult(0, "no activity keyguard lines", ""),
+                CommandResult(0, "no trust lines", ""),
+                # should still swipe+pin because phone was just woken from sleep
+                CommandResult(0, "Physical size: 1080x2400", ""),
+                CommandResult(0, "", ""),
+                CommandResult(0, "", ""),
+                CommandResult(0, "", ""),
+                CommandResult(0, "com.spotify.music/.MainActivity", ""),
+                CommandResult(0, "Starting: Intent { ... }", ""),
+            ]
+        )
+        mgr = AdbManager(DeviceConfig(ip="192.168.1.40", port=41895), "adb", runner=runner)
+        controller = PhoneController(
+            adb=mgr,
+            unlock=UnlockConfig(mode="pin", post_wake_delay_ms=0, post_unlock_delay_ms=0),
+            pin_provider=lambda _s, _u: "1234",
+            sleep_fn=lambda _sec: None,
+        )
+        result = controller.wake_unlock_and_launch(
+            HotkeyAction(name="Spotify", hotkey="<ctrl>+<alt>+1", package="com.spotify.music")
+        )
+        self.assertTrue(result["woke"])
+        self.assertTrue(result["unlocked"])
 
     def test_component_with_dollar_sign_is_shell_quoted(self) -> None:
         runner = FakeAdbRunner(

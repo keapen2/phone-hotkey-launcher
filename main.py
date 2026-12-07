@@ -6,8 +6,11 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 from pathlib import Path
 import queue
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -19,6 +22,46 @@ from phone_actions import PhoneController, UnlockError
 
 LOGGER = logging.getLogger("phone_hotkey_launcher")
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.yaml"
+DEFAULT_LOG_DIR = Path(__file__).resolve().parent / "logs"
+
+
+def _pid_file(log_dir: Path = DEFAULT_LOG_DIR) -> Path:
+    return log_dir / "daemon.pid"
+
+
+def _stop_existing_daemon(log_dir: Path = DEFAULT_LOG_DIR) -> bool:
+    """Stop any running Phone Hotkey Launcher daemon tracked by daemon.pid."""
+    pid_path = _pid_file(log_dir)
+    if not pid_path.exists():
+        return False
+
+    try:
+        old_pid = int(pid_path.read_text(encoding="utf-8").strip())
+    except ValueError:
+        pid_path.unlink(missing_ok=True)
+        return False
+
+    if old_pid == os.getpid():
+        return False
+
+    stopped = False
+    try:
+        probe = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {old_pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if "python" in probe.stdout.lower():
+            os.kill(old_pid, signal.SIGTERM)
+            stopped = True
+            LOGGER.info("Stopped previous daemon instance (PID %d).", old_pid)
+    except Exception:
+        pass
+
+    pid_path.unlink(missing_ok=True)
+    return stopped
 
 
 def configure_logging(log_dir: Path, verbose: bool = False) -> None:
@@ -198,64 +241,72 @@ def run_daemon(config: AppConfig) -> int:
 
     stop_event = threading.Event()
 
-    if config.tray_icon:
-        import pystray
+    _stop_existing_daemon()
+    pid_path = _pid_file()
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.write_text(str(os.getpid()), encoding="utf-8")
 
-        def on_quit(icon, _item):
-            stop_event.set()
-            icon.stop()
+    try:
+        if config.tray_icon:
+            import pystray
 
-        def make_menu_callback(act: HotkeyAction):
-            return lambda _icon, _item: dispatcher.submit(act)
+            def on_quit(icon, _item):
+                stop_event.set()
+                icon.stop()
 
-        def format_label(act: HotkeyAction) -> str:
-            prefix = f"[{act.device}] " if multi_device and act.device else ""
-            return f"{prefix}{act.name} ({act.hotkey})"
+            def make_menu_callback(act: HotkeyAction):
+                return lambda _icon, _item: dispatcher.submit(act)
 
-        action_items = [
-            pystray.MenuItem(format_label(act), make_menu_callback(act))
-            for act in config.hotkeys
-        ]
-        menu = pystray.Menu(
-            *action_items,
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Quit", on_quit),
-        )
-        icon = pystray.Icon(
-            "phone_hotkey_launcher",
-            _create_tray_image(),
-            "Phone Hotkey Launcher",
-            menu,
-        )
-        tray_icon_ref.append(icon)
+            def format_label(act: HotkeyAction) -> str:
+                prefix = f"[{act.device}] " if multi_device and act.device else ""
+                return f"{prefix}{act.name} ({act.hotkey})"
 
-        def notify_pump() -> None:
-            while not stop_event.is_set():
-                try:
-                    title, message = notify_queue.get(timeout=0.5)
-                    icon.notify(message, title)
-                except queue.Empty:
-                    continue
-                except Exception:
-                    continue
+            action_items = [
+                pystray.MenuItem(format_label(act), make_menu_callback(act))
+                for act in config.hotkeys
+            ]
+            menu = pystray.Menu(
+                *action_items,
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Quit", on_quit),
+            )
+            icon = pystray.Icon(
+                "phone_hotkey_launcher",
+                _create_tray_image(),
+                "Phone Hotkey Launcher",
+                menu,
+            )
+            tray_icon_ref.append(icon)
 
-        threading.Thread(target=notify_pump, daemon=True).start()
-        icon.run_detached()
-        try:
-            while not stop_event.is_set():
-                time.sleep(0.25)
-        except KeyboardInterrupt:
-            stop_event.set()
-            icon.stop()
-    else:
-        try:
-            while not stop_event.is_set():
-                time.sleep(0.25)
-        except KeyboardInterrupt:
-            stop_event.set()
+            def notify_pump() -> None:
+                while not stop_event.is_set():
+                    try:
+                        title, message = notify_queue.get(timeout=0.5)
+                        icon.notify(message, title)
+                    except queue.Empty:
+                        continue
+                    except Exception:
+                        continue
 
-    listener.stop()
-    dispatcher.shutdown()
+            threading.Thread(target=notify_pump, daemon=True).start()
+            icon.run_detached()
+            try:
+                while not stop_event.is_set():
+                    time.sleep(0.25)
+            except KeyboardInterrupt:
+                stop_event.set()
+                icon.stop()
+        else:
+            try:
+                while not stop_event.is_set():
+                    time.sleep(0.25)
+            except KeyboardInterrupt:
+                stop_event.set()
+    finally:
+        listener.stop()
+        dispatcher.shutdown()
+        if pid_path.exists() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            pid_path.unlink(missing_ok=True)
     return 0
 
 
@@ -274,6 +325,7 @@ def cli(argv: list[str] | None = None) -> int:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("run", help="Run the background global hotkey listener")
+    subparsers.add_parser("stop", help="Stop any running background hotkey listener")
     subparsers.add_parser("status", help="Check Wireless ADB connection and screen state")
 
     trigger_parser = subparsers.add_parser(
@@ -284,7 +336,15 @@ def cli(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
-    configure_logging(Path(__file__).resolve().parent / "logs", verbose=args.verbose)
+    configure_logging(DEFAULT_LOG_DIR, verbose=args.verbose)
+
+    if args.command == "stop":
+        if _stop_existing_daemon():
+            print("Stopped running Phone Hotkey Launcher daemon.")
+        else:
+            print("No tracked daemon PID found.")
+        return 0
+
     config = load_config(args.config)
 
     if args.command == "run":

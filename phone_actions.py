@@ -16,9 +16,16 @@ LOGGER = logging.getLogger(__name__)
 _WAKEFULNESS_RE = re.compile(r"mWakefulness=(\w+)")
 _SCREEN_STATE_RE = re.compile(r"(?:mScreenState|Display Power:\s*state)=(\w+)")
 _LOCK_TRUE_RE = re.compile(
-    r"(?:mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen)=(true|false)",
+    r"\b(?:mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|"
+    r"mKeyguardShowing|isKeyguardShowing|KeyguardShowing|showingAndNotOccluded)=(true|false)\b",
     re.IGNORECASE,
 )
+_KEYGUARD_DELEGATE_RE = re.compile(
+    r"KeyguardServiceDelegate\b[^\r\n]*(?:\r?\n[ \t]+[^\r\n]+){1,12}",
+    re.IGNORECASE,
+)
+_DELEGATE_SHOWING_RE = re.compile(r"\bshowing=(true|false)\b", re.IGNORECASE)
+_TRUST_LOCKED_RE = re.compile(r"\bdeviceLocked=(1|0|true|false)\b", re.IGNORECASE)
 _WM_OVERRIDE_RE = re.compile(r"Override size:\s*(\d+)x(\d+)")
 _WM_PHYSICAL_RE = re.compile(r"Physical size:\s*(\d+)x(\d+)")
 
@@ -59,12 +66,28 @@ def parse_is_awake(power_output: str, display_output: str = "") -> bool:
     return False
 
 
-def parse_is_locked(window_output: str) -> bool:
-    """Determine whether the Android keyguard / lockscreen is currently showing."""
-    matches = _LOCK_TRUE_RE.findall(window_output)
+def parse_is_locked_state(dumpsys_output: str) -> bool | None:
+    """Return True/False if a known keyguard state marker is found, else None."""
+    matches = _LOCK_TRUE_RE.findall(dumpsys_output)
     if matches:
         return any(val.lower() == "true" for val in matches)
-    return False
+
+    delegate_block = _KEYGUARD_DELEGATE_RE.search(dumpsys_output)
+    if delegate_block:
+        showing_match = _DELEGATE_SHOWING_RE.search(delegate_block.group(0))
+        if showing_match:
+            return showing_match.group(1).lower() == "true"
+
+    trust_match = _TRUST_LOCKED_RE.search(dumpsys_output)
+    if trust_match:
+        return trust_match.group(1).lower() in ("1", "true")
+
+    return None
+
+
+def parse_is_locked(window_output: str) -> bool:
+    """Determine whether the Android keyguard / lockscreen is currently showing."""
+    return bool(parse_is_locked_state(window_output))
 
 
 def parse_screen_size(wm_size_output: str) -> tuple[int, int]:
@@ -105,13 +128,31 @@ class PhoneController:
         self._sleep = sleep_fn
         self._cached_size: tuple[int, int] | None = None
 
+    def _check_is_locked(self, assume_locked_if_unknown: bool = False) -> bool:
+        """Query window, activity KeyguardController, and trust services for lock state."""
+        window_out = self.adb.shell(["dumpsys", "window"])
+        state = parse_is_locked_state(window_out)
+        if state is not None:
+            return state
+
+        activity_out = self.adb.shell(["dumpsys", "activity", "activities"])
+        state = parse_is_locked_state(activity_out)
+        if state is not None:
+            return state
+
+        trust_out = self.adb.shell(["dumpsys", "trust"])
+        state = parse_is_locked_state(trust_out)
+        if state is not None:
+            return state
+
+        return assume_locked_if_unknown
+
     def get_status(self) -> DeviceStatus:
         """Connect if needed and query current wakefulness and lock state."""
         target = self.adb.ensure_connected()
         power_out = self.adb.shell(["dumpsys", "power"])
         is_awake = parse_is_awake(power_out)
-        window_out = self.adb.shell(["dumpsys", "window"])
-        is_locked = parse_is_locked(window_out)
+        is_locked = self._check_is_locked(assume_locked_if_unknown=False)
         return DeviceStatus(target=target, is_awake=is_awake, is_locked=is_locked)
 
     def get_screen_size(self) -> tuple[int, int]:
@@ -124,8 +165,8 @@ class PhoneController:
     def _swipe_up_to_unlock(self) -> None:
         width, height = self.get_screen_size()
         x = width // 2
-        y_start = int(height * 0.80)
-        y_end = int(height * 0.25)
+        y_start = round(height * 0.82)
+        y_end = round(height * 0.22)
         self.adb.shell(
             [
                 "input",
@@ -153,7 +194,7 @@ class PhoneController:
             self._sleep(self.unlock.post_wake_delay_ms / 1000.0)
         return True
 
-    def unlock_if_needed(self) -> bool:
+    def unlock_if_needed(self, assume_locked_if_unknown: bool = False) -> bool:
         """Unlock the phone according to `unlock.mode` if the lockscreen is active.
 
         Returns True if an unlock sequence was performed.
@@ -161,8 +202,7 @@ class PhoneController:
         if self.unlock.mode == "none":
             return False
 
-        window_out = self.adb.shell(["dumpsys", "window"])
-        if not parse_is_locked(window_out):
+        if not self._check_is_locked(assume_locked_if_unknown=assume_locked_if_unknown):
             return False
 
         LOGGER.info("Unlocking phone (mode=%s)...", self.unlock.mode)
@@ -234,7 +274,7 @@ class PhoneController:
         """Connect to the phone, wake & unlock it if needed, and launch the target app."""
         target = self.adb.ensure_connected()
         woke = self.wake_if_needed()
-        unlocked = self.unlock_if_needed()
+        unlocked = self.unlock_if_needed(assume_locked_if_unknown=woke)
         launched = self.launch_app(action)
         return {
             "target": target,
